@@ -38,6 +38,14 @@ jobs:
           EOF
           chmod 600 ~/.oci/config
 
+      - name: Testar credenciais OCI
+        run: |
+          echo "Linhas da chave: $(wc -l < ~/.oci/oci_api_key.pem)"
+          head -1 ~/.oci/oci_api_key.pem
+          tail -1 ~/.oci/oci_api_key.pem
+          openssl pkey -in ~/.oci/oci_api_key.pem -noout -check && echo "Chave privada válida"
+          oci iam tenancy get --tenancy-id "$(awk -F= '/^tenancy=/{print $2}' ~/.oci/config)" --query 'data.name' --raw-output
+
       - name: Tentar Apply da stack securo-vm
         run: |
           set -u
@@ -63,7 +71,7 @@ jobs:
           # Se já existe instância A1 ativa, não tenta de novo (anti-duplicação).
           existing=$(oci compute instance list --compartment-id "$TENANCY_ID" --region "$REGION" \
             --query 'data[?"lifecycle-state"!=`TERMINATED` && "lifecycle-state"!=`TERMINATING`].{id:id,shape:shape,state:"lifecycle-state"}' \
-            --output json 2>/dev/null || echo '[]')
+            --output json 2>/tmp/oci-existing.err || echo '[]')
           if echo "$existing" | grep -q 'VM.Standard.A1.Flex'; then
             log "Já existe instância A1 ativa, nada a fazer:"
             echo "$existing"
@@ -71,9 +79,12 @@ jobs:
           fi
 
           STACK_ID=$(oci resource-manager stack list --compartment-id "$TENANCY_ID" --region "$REGION" \
-            --query "data[?\"display-name\"=='$STACK_NAME'].id | [0]" --raw-output 2>/dev/null)
+            --query "data[?\"display-name\"=='$STACK_NAME'].id | [0]" --raw-output 2>/tmp/oci-stack.err || true)
           if [ -z "$STACK_ID" ] || [ "$STACK_ID" = "null" ]; then
-            log "ERRO: stack $STACK_NAME não encontrada no compartment root"
+            log "ERRO: stack $STACK_NAME não encontrada no compartment root. Erro da Oracle:"
+            cat /tmp/oci-stack.err
+            log "Erro ao listar instâncias (se houve):"
+            cat /tmp/oci-existing.err
             exit 1
           fi
           log "Stack $STACK_NAME encontrada. Tentando Apply a cada ${SLEEP_SECONDS}s por até ${MAX_MINUTES} min."
