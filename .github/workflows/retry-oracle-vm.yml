@@ -1,0 +1,129 @@
+name: Retry Oracle VM (securo-vm)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # De hora em hora; cada execução tenta por até 50 minutos.
+    - cron: "7 * * * *"
+
+concurrency:
+  group: retry-oracle-vm
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Instalar OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Configurar credenciais OCI
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=sa-saopaulo-1
+          key_file=~/.oci/oci_api_key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Tentar Apply da stack securo-vm
+        run: |
+          set -u
+
+          # Tenta o Apply da stack securo-vm até pegar capacidade.
+          # Pré-requisitos: OCI CLI configurada em ~/.oci/config (perfil DEFAULT),
+          # região sa-saopaulo-1. Não cria nada além do job de Apply da stack existente.
+
+          STACK_NAME="${STACK_NAME:-securo-vm}"
+          REGION="${OCI_REGION:-sa-saopaulo-1}"
+          MAX_MINUTES="${MAX_MINUTES:-50}"
+          SLEEP_SECONDS="${SLEEP_SECONDS:-180}"
+          DEADLINE=$(( $(date +%s) + MAX_MINUTES * 60 ))
+
+          log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+
+          TENANCY_ID=$(awk -F= '/^tenancy=/{print $2}' ~/.oci/config | head -1 | tr -d ' \r')
+          if [ -z "$TENANCY_ID" ]; then
+            log "ERRO: tenancy não encontrado em ~/.oci/config"
+            exit 1
+          fi
+
+          # Se já existe instância A1 ativa, não tenta de novo (anti-duplicação).
+          existing=$(oci compute instance list --compartment-id "$TENANCY_ID" --region "$REGION" \
+            --query 'data[?"lifecycle-state"!=`TERMINATED` && "lifecycle-state"!=`TERMINATING`].{id:id,shape:shape,state:"lifecycle-state"}' \
+            --output json 2>/dev/null || echo '[]')
+          if echo "$existing" | grep -q 'VM.Standard.A1.Flex'; then
+            log "Já existe instância A1 ativa, nada a fazer:"
+            echo "$existing"
+            exit 0
+          fi
+
+          STACK_ID=$(oci resource-manager stack list --compartment-id "$TENANCY_ID" --region "$REGION" \
+            --query "data[?\"display-name\"=='$STACK_NAME'].id | [0]" --raw-output 2>/dev/null)
+          if [ -z "$STACK_ID" ] || [ "$STACK_ID" = "null" ]; then
+            log "ERRO: stack $STACK_NAME não encontrada no compartment root"
+            exit 1
+          fi
+          log "Stack $STACK_NAME encontrada. Tentando Apply a cada ${SLEEP_SECONDS}s por até ${MAX_MINUTES} min."
+
+          attempt=0
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            attempt=$((attempt + 1))
+            log "Tentativa $attempt: criando job de Apply..."
+            job_id=$(oci resource-manager job create-apply-job \
+              --stack-id "$STACK_ID" --region "$REGION" \
+              --execution-plan-strategy AUTO_APPROVED \
+              --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
+              --max-wait-seconds 900 \
+              --query 'data.id' --raw-output 2>/tmp/oci-apply.err)
+            if [ -z "$job_id" ]; then
+              log "Falha ao criar job:"
+              cat /tmp/oci-apply.err
+              if grep -qiE 'TooManyRequests|429' /tmp/oci-apply.err; then
+                log "Rate limit da Oracle, recuando 5 min."
+                sleep 300
+                continue
+              fi
+              exit 1
+            fi
+
+            state=$(oci resource-manager job get --job-id "$job_id" --region "$REGION" \
+              --query 'data."lifecycle-state"' --raw-output)
+            log "Job $job_id terminou: $state"
+
+            if [ "$state" = "SUCCEEDED" ]; then
+              log "SUCESSO: VM criada. Instâncias:"
+              oci compute instance list --compartment-id "$TENANCY_ID" --region "$REGION" \
+                --query 'data[?"lifecycle-state"!=`TERMINATED`].{name:"display-name",shape:shape,state:"lifecycle-state",id:id}' \
+                --output table
+              log "Pegue o IP público em Compute > Instances no console e desative este workflow."
+              exit 0
+            fi
+
+            oci resource-manager job get-job-logs-content --job-id "$job_id" --region "$REGION" \
+              > /tmp/oci-job.log 2>/dev/null || true
+            if grep -qiE 'Out of host capacity|Out of capacity' /tmp/oci-job.log; then
+              log "Sem capacidade ainda. Aguardando ${SLEEP_SECONDS}s..."
+              sleep "$SLEEP_SECONDS"
+              continue
+            fi
+
+            log "Erro que não é capacidade, parando. Trecho do log:"
+            tail -30 /tmp/oci-job.log
+            exit 1
+          done
+
+          log "Janela de ${MAX_MINUTES} min acabou sem capacidade. Próxima execução tenta de novo."
+          exit 0
