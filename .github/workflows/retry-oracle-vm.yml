@@ -25,6 +25,10 @@ jobs:
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
         run: |
+          # Limpa os secrets: aceita valor puro ou linha inteira do preview (user=..., etc.)
+          OCI_USER_OCID=$(printf '%s' "$OCI_USER_OCID" | grep -oE 'ocid1\.user\.[A-Za-z0-9._-]+' | head -1)
+          OCI_TENANCY_OCID=$(printf '%s' "$OCI_TENANCY_OCID" | grep -oE 'ocid1\.tenancy\.[A-Za-z0-9._-]+' | head -1)
+          OCI_FINGERPRINT=$(printf '%s' "$OCI_FINGERPRINT" | grep -oiE '([0-9a-f]{2}:){15}[0-9a-f]{2}' | head -1)
           mkdir -p ~/.oci
           printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/oci_api_key.pem
           chmod 600 ~/.oci/oci_api_key.pem
