@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     # De hora em hora; cada execução tenta por até 50 minutos.
-    - cron: "7 * * * *"
+    - cron: "7,37 * * * *"
 
 concurrency:
   group: retry-oracle-vm
@@ -13,7 +13,7 @@ concurrency:
 jobs:
   retry:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 355
     steps:
       - name: Instalar OCI CLI
         run: pip install --quiet oci-cli
@@ -60,7 +60,7 @@ jobs:
 
           STACK_NAME="${STACK_NAME:-securo-vm}"
           REGION="${OCI_REGION:-sa-saopaulo-1}"
-          MAX_MINUTES="${MAX_MINUTES:-50}"
+          MAX_MINUTES="${MAX_MINUTES:-330}"
           SLEEP_SECONDS="${SLEEP_SECONDS:-180}"
           DEADLINE=$(( $(date +%s) + MAX_MINUTES * 60 ))
 
