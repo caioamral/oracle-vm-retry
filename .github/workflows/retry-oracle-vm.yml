@@ -102,7 +102,7 @@ jobs:
               --execution-plan-strategy AUTO_APPROVED \
               --wait-for-state SUCCEEDED --wait-for-state FAILED --wait-for-state CANCELED \
               --max-wait-seconds 900 \
-              --query 'data.id' --raw-output 2>/tmp/oci-apply.err)
+              --query 'data.id' --raw-output 2>/tmp/oci-apply.err) || true
             if [ -z "$job_id" ]; then
               log "Falha ao criar job:"
               cat /tmp/oci-apply.err
@@ -115,7 +115,13 @@ jobs:
             fi
 
             state=$(oci resource-manager job get --job-id "$job_id" --region "$REGION" \
-              --query 'data."lifecycle-state"' --raw-output)
+              --query 'data."lifecycle-state"' --raw-output 2>/tmp/oci-state.err) || true
+            if [ -z "$state" ]; then
+              log "Não consegui ler o estado do job, aguardando ${SLEEP_SECONDS}s..."
+              cat /tmp/oci-state.err
+              sleep "$SLEEP_SECONDS"
+              continue
+            fi
             log "Job $job_id terminou: $state"
 
             if [ "$state" = "SUCCEEDED" ]; then
